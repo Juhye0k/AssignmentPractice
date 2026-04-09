@@ -26,25 +26,6 @@
   - JDBC URL: `jdbc:h2:mem:testdb`
   - User: `sa` / Password: `1234`
 
-## 프로젝트 구조
-
-```
-src/main/java/.../
-├── TossAssignmentPracticeApplication.java
-├── payment/                    # 문제 1: 결제
-│   ├── entity/                 # Payment, PaymentEvent (INSERT-ONLY 원장)
-│   ├── repository/
-│   ├── service/PaymentService  # ← TODO (1-3, 1-4) 구현
-│   ├── controller/
-│   ��── dto/
-│   └── exception/
-└── settlement/                 # 문제 2: 정산
-    ├── entity/                 # Settlement, MerchantContract
-    ├── repository/
-    ├── service/SettlementService  # ← TODO (2-1, 2-2, 2-3) 구현
-    ├── controller/
-    └── dto/
-```
 
 ## 구현할 TODO 목록
 
@@ -81,10 +62,6 @@ src/main/java/.../
 ## API 테스트
 
 `curl/` 폴더에 API별 curl 명령어가 있습니다.
-
-## 제한 시간
-
-**5시간**
 
 ## 주의사항
 
