@@ -5,12 +5,18 @@ import me.juhye0k.tossassignmentpractice.payment.dto.PaymentApproveRequest;
 import me.juhye0k.tossassignmentpractice.payment.dto.PaymentCancelRequest;
 import me.juhye0k.tossassignmentpractice.payment.dto.PaymentResponse;
 import me.juhye0k.tossassignmentpractice.payment.entity.*;
+import me.juhye0k.tossassignmentpractice.payment.exception.ExceptionType;
 import me.juhye0k.tossassignmentpractice.payment.exception.PaymentException;
 import me.juhye0k.tossassignmentpractice.payment.repository.PaymentEventRepository;
 import me.juhye0k.tossassignmentpractice.payment.repository.PaymentRepository;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.retry.annotation.Recover;
+import org.springframework.retry.annotation.Retryable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -26,7 +32,7 @@ public class PaymentService {
     @Transactional(readOnly = true)
     public PaymentResponse getPayment(String paymentKey) {
         Payment payment = paymentRepository.findByPaymentKey(paymentKey)
-                .orElseThrow(() -> PaymentException.notFound(paymentKey));
+                .orElseThrow(() -> new PaymentException(ExceptionType.NOT_FOUND_PAYMENT));
         return PaymentResponse.from(payment);
     }
 
@@ -47,7 +53,30 @@ public class PaymentService {
     //  - 동시에 같은 요청이 들어올 경우를 고려하세요.
     @Transactional
     public PaymentResponse approve(PaymentApproveRequest request) {
-        throw new UnsupportedOperationException("TODO: 구현하세요");
+        Optional<PaymentEvent> existingEvent = paymentEventRepository.findByIdempotencyKey(request.getIdempotencyKey());
+
+        if(existingEvent.isPresent()) {
+            Payment payment = paymentRepository.findByPaymentKey(existingEvent.get().getPaymentKey())
+                    .orElseThrow(() -> new PaymentException(ExceptionType.INVALID_VALUE));
+            return PaymentResponse.from(payment);
+        }
+        Optional<Payment> duplicatePayment = paymentRepository.findByOrderIdAndMerchantId(request.getOrderId(), request.getMerchantId());
+        if(duplicatePayment.isPresent()) {
+            throw new PaymentException(ExceptionType.DUPLICATE_ORDER);
+        }
+        String paymentKey = "pay_" + UUID.randomUUID();
+        Payment payment = Payment.create(
+                paymentKey,
+                request.getOrderId(),
+                request.getMerchantId(),
+                PayMethod.valueOf(request.getPayMethod()),
+                request.getAmount()
+        );
+        payment.approve();
+        Payment savedPayment = paymentRepository.save(payment);
+        PaymentEvent paymentEvent = PaymentEvent.createApproval(savedPayment.getId(), paymentKey, request.getAmount(), request.getIdempotencyKey(), request.getMerchantId());
+        paymentEventRepository.save(paymentEvent);
+        return PaymentResponse.from(savedPayment);
     }
 
     // TODO (1-4): 결제 취소 API를 구현하세요.
@@ -65,7 +94,37 @@ public class PaymentService {
     //  - 동시에 같은 결제에 대해 취소 요청이 들어올 경우를 고려하세요.
     //  - 낙관적 락(Optimistic Lock)이 실패하면 어떻게 처리해야 할까요?
     @Transactional
+    @Retryable(
+            value = {OptimisticLockingFailureException.class},
+            maxAttempts = 3,
+            backoff = @Backoff(delay = 100)
+    )
     public PaymentResponse cancel(String paymentKey, PaymentCancelRequest request) {
-        throw new UnsupportedOperationException("TODO: 구현하세요");
+        Optional<PaymentEvent> existingEvent =
+                paymentEventRepository.findByIdempotencyKey(request.getIdempotencyKey());
+        if(existingEvent.isPresent()) {
+            Payment payment = paymentRepository.findByPaymentKey(existingEvent.get().getPaymentKey())
+                    .orElseThrow(() -> new PaymentException(ExceptionType.NOT_FOUND_PAYMENT));
+            return PaymentResponse.from(payment);
+        }
+
+        Payment existingPayment =
+                paymentRepository.findByPaymentKey(existingEvent.get().getPaymentKey())
+                        .orElseThrow(()-> new PaymentException(ExceptionType.INVALID_VALUE));
+        existingPayment.cancel(request.getCancelAmount());
+        PaymentEvent newPaymentEvent = PaymentEvent.createCancel(
+                existingPayment.getId(),
+                paymentKey,
+                request.getCancelAmount(),
+                request.getIdempotencyKey(),
+                existingPayment.getMerchantId()
+        );
+        paymentRepository.save(existingPayment);
+        paymentEventRepository.save(newPaymentEvent);
+        return PaymentResponse.from(existingPayment);
+    }
+    @Recover
+    public PaymentResponse recover(OptimisticLockingFailureException e, String paymentKey, PaymentCancelRequest request) {
+        throw new PaymentException(ExceptionType.CONCURRENT_MODIFICATION);
     }
 }

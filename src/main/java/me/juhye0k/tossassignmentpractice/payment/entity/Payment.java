@@ -4,6 +4,8 @@ import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
+import me.juhye0k.tossassignmentpractice.payment.exception.ExceptionType;
+import me.juhye0k.tossassignmentpractice.payment.exception.PaymentException;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -54,6 +56,8 @@ public class Payment {
     @Column(nullable = false, length = 20)
     private PaymentStatus status;
 
+
+
     @Column(nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
@@ -83,7 +87,10 @@ public class Payment {
     //  - status를 APPROVED로 변경합니다.
     //  - READY 상태가 아니면 예외를 발생시켜야 합니다.
     public void approve() {
-        throw new UnsupportedOperationException("TODO: 구현하세요");
+        if(status != PaymentStatus.READY)
+            throw new PaymentException(ExceptionType.INVALID_PAYMENT_STATUS);
+        status = PaymentStatus.APPROVED;
+        updatedAt = LocalDateTime.now();
     }
 
     // TODO (1-2): 결제 취소 처리 메서드를 구현하세요.
@@ -93,6 +100,16 @@ public class Payment {
     //  - cancelAmount가 balanceAmount보다 크면 예외를 발생시켜야 합니다.
     //  - cancelAmount가 0 이하이면 예외를 발생시켜야 합니다.
     public void cancel(BigDecimal cancelAmount) {
-        throw new UnsupportedOperationException("TODO: 구현하세요");
+        if(status != PaymentStatus.APPROVED && status != PaymentStatus.PARTIAL_CANCELED)
+                throw new PaymentException(ExceptionType.INVALID_PAYMENT_STATUS);
+        if(cancelAmount == null || cancelAmount.compareTo(BigDecimal.ZERO) <= 0)
+            throw new PaymentException(ExceptionType.INVALID_VALUE);
+        if(balanceAmount.compareTo(cancelAmount)<0)
+            throw new PaymentException(ExceptionType.INVALID_VALUE);
+        balanceAmount = balanceAmount.subtract(cancelAmount);
+
+
+        status = balanceAmount.compareTo(BigDecimal.ZERO) == 0 ? PaymentStatus.CANCELED : PaymentStatus.PARTIAL_CANCELED;
+        updatedAt = LocalDateTime.now();
     }
 }

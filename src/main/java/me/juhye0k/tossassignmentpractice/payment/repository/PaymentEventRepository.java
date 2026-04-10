@@ -1,5 +1,6 @@
 package me.juhye0k.tossassignmentpractice.payment.repository;
 
+import me.juhye0k.tossassignmentpractice.payment.entity.Payment;
 import me.juhye0k.tossassignmentpractice.payment.entity.PaymentEvent;
 import org.springframework.data.jpa.repository.JpaRepository;
 
@@ -13,4 +14,8 @@ public interface PaymentEventRepository extends JpaRepository<PaymentEvent, Long
     List<PaymentEvent> findByPaymentIdOrderByCreatedAtAsc(Long paymentId);
 
     boolean existsByIdempotencyKey(String idempotencyKey);
+
+    Optional<PaymentEvent> findByOrderIdAndMerchantId(String orderId, String merchantId);
+
+    Optional<PaymentEvent> findByPaymentKey(String paymentId);
 }

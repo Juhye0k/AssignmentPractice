@@ -29,11 +29,11 @@ public class PaymentEvent {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    /** 결제 ID (Payment.id) */
+    /** 결제 ID (Payment.id)  한 결제에 대해 승인/취소 이벤트가 여러 개 생길 수 있으므로 어떤 이벤트인지 */
     @Column(nullable = false)
     private Long paymentId;
 
-    /** 결제 고유 키 */
+    /** 결제 고유 키 -> 외부 결제 시스템이나 비즈니스에서 쓰는 결제 고유 키 */
     @Column(nullable = false, length = 64)
     private String paymentKey;
 
@@ -46,7 +46,7 @@ public class PaymentEvent {
     @Column(nullable = false, precision = 12, scale = 0)
     private BigDecimal amount;
 
-    /** 멱등키 - 동일한 요청의 중복 처리를 방지합니다 */
+    /** 멱등키 - 동일한 요청의 중복 처리를 방지합니다 db에서 중복 저장을 막음. 같은 취소 요청을 두 번 보내도 같은 키면 한 번만 인정하도록 설계*/
     @Column(nullable = false, unique = true, length = 64)
     private String idempotencyKey;
 
