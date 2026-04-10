@@ -9,6 +9,7 @@ import me.juhye0k.tossassignmentpractice.payment.exception.ExceptionType;
 import me.juhye0k.tossassignmentpractice.payment.exception.PaymentException;
 import me.juhye0k.tossassignmentpractice.payment.repository.PaymentEventRepository;
 import me.juhye0k.tossassignmentpractice.payment.repository.PaymentRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.retry.annotation.Backoff;
 import org.springframework.retry.annotation.Recover;
@@ -36,34 +37,26 @@ public class PaymentService {
         return PaymentResponse.from(payment);
     }
 
-    // TODO (1-3): 결제 승인 API를 구현하세요.
-    //
-    // 요구사항:
-    //  1) orderId + merchantId 조합이 이미 존재하면 중복 주문 예외를 발생시킵니다.
-    //  2) 멱등성을 보장해야 합니다.
-    //     - 동일한 idempotencyKey로 요청이 들어오면, 새로 결제를 생성하지 않고
-    //       기존 결제 결과를 반환합니다.
-    //  3) Payment 엔티티를 생성하고 승인 처리합니다.
-    //     - paymentKey는 "pay_" + UUID 형태로 생성합니다.
-    //  4) PaymentEvent(APPROVAL)를 INSERT-ONLY 원장에 기록합니다.
-    //  5) PaymentResponse를 반환합니다.
-    //
-    // 힌트:
-    //  - PayMethod.valueOf()를 사용하여 문자열을 enum으로 변환할 수 있습니다.
-    //  - 동시에 같은 요청이 들어올 경우를 고려하세요.
+    /**
+     * 결제 승인.
+     *
+     * 멱등성: 동일한 idempotencyKey(APPROVAL)로 재요청 시 기존 결제를 그대로 반환.
+     * 동시성: 같은 idempotencyKey 또는 같은 orderId+merchantId가 거의 동시에 들어와도
+     *        unique 제약 + DataIntegrityViolationException 핸들링으로 단 한 건만 성공.
+     */
     @Transactional
     public PaymentResponse approve(PaymentApproveRequest request) {
-        Optional<PaymentEvent> existingEvent = paymentEventRepository.findByIdempotencyKey(request.getIdempotencyKey());
-
-        if(existingEvent.isPresent()) {
+        Optional<PaymentEvent> existingEvent = paymentEventRepository
+                .findByIdempotencyKeyAndEventType(request.getIdempotencyKey(), PaymentEventType.APPROVAL);
+        if (existingEvent.isPresent()) {
             Payment payment = paymentRepository.findByPaymentKey(existingEvent.get().getPaymentKey())
-                    .orElseThrow(() -> new PaymentException(ExceptionType.INVALID_VALUE));
+                    .orElseThrow(() -> new PaymentException(ExceptionType.NOT_FOUND_PAYMENT));
             return PaymentResponse.from(payment);
         }
-        Optional<Payment> duplicatePayment = paymentRepository.findByOrderIdAndMerchantId(request.getOrderId(), request.getMerchantId());
-        if(duplicatePayment.isPresent()) {
-            throw new PaymentException(ExceptionType.DUPLICATE_ORDER);
-        }
+
+        paymentRepository.findByOrderIdAndMerchantId(request.getOrderId(), request.getMerchantId())
+                .ifPresent(p -> { throw new PaymentException(ExceptionType.DUPLICATE_ORDER); });
+
         String paymentKey = "pay_" + UUID.randomUUID();
         Payment payment = Payment.create(
                 paymentKey,
@@ -73,26 +66,37 @@ public class PaymentService {
                 request.getAmount()
         );
         payment.approve();
-        Payment savedPayment = paymentRepository.save(payment);
-        PaymentEvent paymentEvent = PaymentEvent.createApproval(savedPayment.getId(), paymentKey, request.getAmount(), request.getIdempotencyKey(), request.getMerchantId());
-        paymentEventRepository.save(paymentEvent);
-        return PaymentResponse.from(savedPayment);
+
+        try {
+            Payment savedPayment = paymentRepository.save(payment);
+            PaymentEvent paymentEvent = PaymentEvent.createApproval(
+                    savedPayment.getId(),
+                    paymentKey,
+                    request.getAmount(),
+                    request.getIdempotencyKey(),
+                    request.getMerchantId()
+            );
+            paymentEventRepository.save(paymentEvent);
+            return PaymentResponse.from(savedPayment);
+        } catch (DataIntegrityViolationException e) {
+            // 동시 요청 경합: 다른 트랜잭션이 같은 idempotencyKey로 먼저 커밋한 경우 기존 결제를 반환.
+            return paymentEventRepository
+                    .findByIdempotencyKeyAndEventType(request.getIdempotencyKey(), PaymentEventType.APPROVAL)
+                    .flatMap(ev -> paymentRepository.findByPaymentKey(ev.getPaymentKey()))
+                    .map(PaymentResponse::from)
+                    .orElseThrow(() -> new PaymentException(ExceptionType.DUPLICATE_ORDER));
+        }
     }
 
-    // TODO (1-4): 결제 취소 API를 구현하세요.
-    //
-    // 요구사항:
-    //  1) paymentKey로 결제를 조회합니다. 없으면 예외를 발생시킵니다.
-    //  2) 멱등성을 보장해야 합니다.
-    //     - 동일한 idempotencyKey로 요청이 들어오면, 새로 취소를 처리하지 않고
-    //       현재 결제 상태를 반환합니다.
-    //  3) Payment의 cancel 메서드를 호출하여 잔액을 차감하고 상태를 변경합니다.
-    //  4) PaymentEvent(CANCEL)를 INSERT-ONLY 원장에 기록합니다.
-    //  5) PaymentResponse를 반환합니다.
-    //
-    // 힌트:
-    //  - 동시에 같은 결제에 대해 취소 요청이 들어올 경우를 고려하세요.
-    //  - 낙관적 락(Optimistic Lock)이 실패하면 어떻게 처리해야 할까요?
+    /**
+     * 결제 취소.
+     *
+     * 멱등성: 동일한 idempotencyKey(CANCEL)로 재요청 시 현재 결제 상태 반환.
+     * 동시성:
+     *  - 낙관적 락(@Version) 실패 시 @Retryable 로 재시도.
+     *  - 모두 실패하면 @Recover 에서 CONCURRENT_MODIFICATION 예외.
+     *  - 동일 idempotencyKey 경합은 DataIntegrityViolationException 로 처리.
+     */
     @Transactional
     @Retryable(
             value = {OptimisticLockingFailureException.class},
@@ -100,31 +104,41 @@ public class PaymentService {
             backoff = @Backoff(delay = 100)
     )
     public PaymentResponse cancel(String paymentKey, PaymentCancelRequest request) {
-        Optional<PaymentEvent> existingEvent =
-                paymentEventRepository.findByIdempotencyKey(request.getIdempotencyKey());
-        if(existingEvent.isPresent()) {
+        Optional<PaymentEvent> existingEvent = paymentEventRepository
+                .findByIdempotencyKeyAndEventType(request.getIdempotencyKey(), PaymentEventType.CANCEL);
+        if (existingEvent.isPresent()) {
             Payment payment = paymentRepository.findByPaymentKey(existingEvent.get().getPaymentKey())
                     .orElseThrow(() -> new PaymentException(ExceptionType.NOT_FOUND_PAYMENT));
             return PaymentResponse.from(payment);
         }
 
-        Payment existingPayment =
-                paymentRepository.findByPaymentKey(existingEvent.get().getPaymentKey())
-                        .orElseThrow(()-> new PaymentException(ExceptionType.INVALID_VALUE));
-        existingPayment.cancel(request.getCancelAmount());
-        PaymentEvent newPaymentEvent = PaymentEvent.createCancel(
-                existingPayment.getId(),
+        Payment payment = paymentRepository.findByPaymentKey(paymentKey)
+                .orElseThrow(() -> new PaymentException(ExceptionType.NOT_FOUND_PAYMENT));
+
+        payment.cancel(request.getCancelAmount());
+
+        PaymentEvent cancelEvent = PaymentEvent.createCancel(
+                payment.getId(),
                 paymentKey,
                 request.getCancelAmount(),
                 request.getIdempotencyKey(),
-                existingPayment.getMerchantId()
+                payment.getMerchantId()
         );
-        paymentRepository.save(existingPayment);
-        paymentEventRepository.save(newPaymentEvent);
-        return PaymentResponse.from(existingPayment);
+
+        try {
+            paymentEventRepository.save(cancelEvent);
+            return PaymentResponse.from(payment);
+        } catch (DataIntegrityViolationException e) {
+            // 동일 idempotencyKey 로 다른 트랜잭션이 먼저 성공한 경우: 최신 상태 조회 후 반환.
+            Payment refreshed = paymentRepository.findByPaymentKey(paymentKey)
+                    .orElseThrow(() -> new PaymentException(ExceptionType.NOT_FOUND_PAYMENT));
+            return PaymentResponse.from(refreshed);
+        }
     }
+
     @Recover
-    public PaymentResponse recover(OptimisticLockingFailureException e, String paymentKey, PaymentCancelRequest request) {
+    public PaymentResponse recover(OptimisticLockingFailureException e,
+                                   String paymentKey, PaymentCancelRequest request) {
         throw new PaymentException(ExceptionType.CONCURRENT_MODIFICATION);
     }
 }
