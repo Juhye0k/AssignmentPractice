@@ -9,5 +9,7 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
 
     Optional<Payment> findByPaymentKey(String paymentKey);
 
-    boolean existsByOrderIdAndMerchantId(String orderId, String merchantId);
+    Optional<Payment> findByOrderIdAndMerchantId(String orderId, String merchantId);
+
+
 }
